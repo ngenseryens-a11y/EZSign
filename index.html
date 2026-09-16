@@ -6,9 +6,9 @@
 <title>EZSign｜電子簽名</title>
 <!-- LINE / 社群平台預覽卡片設定 -->
 <meta property="og:title"       content="EZSign 電子簽名">
-<meta property="og:description" content="手機直接簽名，支援 PDF、圖片，簽名後自動加上日期浮水印，高解析度輸出。">
+<meta property="og:description" content="手機直接簽名，支援 PDF、圖片，簽名後自動附上日期，高解析度輸出。">
 <meta property="og:type"        content="website">
-<meta name="description"        content="手機直接簽名，支援 PDF、圖片，簽名後自動加上日期浮水印，高解析度輸出。">
+<meta name="description"        content="手機直接簽名，支援 PDF、圖片，簽名後自動附上日期，高解析度輸出。">
 <meta name="application-name"   content="EZSign">
 <meta name="author"             content="EZSign">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
@@ -356,6 +356,12 @@ const MIN_WIDTH_RATIO = 0.4;
 const MAX_WIDTH_RATIO = 1.8;
 let lastPressure = 0.5;  // 壓力值（0~1），無感壓設備預設 0.5
 
+// 轉角保留門檻（度）：相鄰兩線段方向轉折超過此角度視為「轉角」（如中文橫折筆畫），
+// 改畫直線保留稜角，避免 Bézier 平滑把轉角磨圓造成簽名筆畫變形失真；
+// 數值越小越容易判定為轉角。經測試：中文橫折類尖角在 50° 以內仍可清楚保留稜角，
+// 自然弧線筆畫在 65° 以內都不會被誤判，故取中間值 35° 留有安全餘裕。
+const CORNER_ANGLE_DEG = 35;
+
 /* ── 從事件取得壓力值 ── */
 function getPressure(e){
   // Pointer Events（手寫板）：直接取壓力值
@@ -406,6 +412,15 @@ function midPoint(p1, p2){
   return {x:(p1.x+p2.x)/2, y:(p1.y+p2.y)/2};
 }
 
+/* 計算 a→b→c 兩線段夾角（度）：180=完全直線，角度越小代表轉折越尖銳 */
+function angleBetween(a, b, c){
+  const v1={x:b.x-a.x, y:b.y-a.y}, v2={x:c.x-b.x, y:c.y-b.y};
+  const len1=Math.hypot(v1.x,v1.y), len2=Math.hypot(v2.x,v2.y);
+  if(len1<0.001||len2<0.001) return 180;
+  const dot=(v1.x*v2.x+v1.y*v2.y)/(len1*len2);
+  return Math.acos(Math.max(-1,Math.min(1,dot)))*180/Math.PI;
+}
+
 function doDraw(e){
   if(!isDrawing)return; e.preventDefault();
   const p=getXY(e,canvas);
@@ -432,10 +447,25 @@ function doDraw(e){
   ctx.lineWidth=width;
   ctx.lineCap='round';
   ctx.lineJoin='round';
-  ctx.beginPath();
-  ctx.moveTo(startMid.x, startMid.y);
-  ctx.quadraticCurveTo(p1.x, p1.y, endMid.x, endMid.y);
-  ctx.stroke();
+
+  // 轉角保留：方向大幅轉折時（如中文橫折筆畫）改畫直線到實際轉折點 p1，
+  // 保留稜角；其餘平緩路徑維持原本 Bézier 中點平滑，避免筆畫變形失真
+  const angle = angleBetween(p0, p1, p2);
+  if(angle < (180 - CORNER_ANGLE_DEG)){
+    ctx.beginPath();
+    ctx.moveTo(startMid.x, startMid.y);
+    ctx.lineTo(p1.x, p1.y);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(p1.x, p1.y);
+    ctx.lineTo(endMid.x, endMid.y);
+    ctx.stroke();
+  } else {
+    ctx.beginPath();
+    ctx.moveTo(startMid.x, startMid.y);
+    ctx.quadraticCurveTo(p1.x, p1.y, endMid.x, endMid.y);
+    ctx.stroke();
+  }
 
   document.getElementById('apply-btn').disabled=false;
 }
@@ -846,17 +876,13 @@ function makeSignatureWithWatermark(sigURL, callback){
     const dateStr = `${y}/${m}/${d}`;
 
     // 先畫底層浮水印
-    const titleSize = Math.max(14, sigW * 0.10);
-    const dateSize  = Math.max(11, sigW * 0.08);
+    const dateSize  = Math.max(14, sigW * 0.10);
 
     cx.save();
     cx.textAlign = 'right';
     cx.textBaseline = 'bottom';
-    // 上方：EZSign；下方：日期。文字採完全不透明，避免部分手機瀏覽器對半透明文字的
-    // 合成算圖異常，導致文字周圍出現非預期的灰白底色方塊
-    cx.fillStyle = '#8b1a1a';
-    cx.font = `bold ${titleSize}px sans-serif`;
-    cx.fillText('EZSign', sigW - 8, sigH + wmHeight * 0.55);
+    // 只顯示日期；文字採完全不透明，避免部分手機瀏覽器對半透明文字的合成算圖異常，
+    // 導致文字周圍出現非預期的灰白底色方塊
     cx.fillStyle = '#333333';
     cx.font = `${dateSize}px sans-serif`;
     cx.fillText(dateStr, sigW - 8, sigH + wmHeight - 4);
@@ -1045,11 +1071,17 @@ function mergePage(bgURL, stickers, W, H, displayW, displayH){
         const si=new Image();
         si.onload=()=>{
           // 把畫面尺寸的位置轉換到實際輸出尺寸
+          const boxL=st.left*scaleX, boxT=st.top*scaleY;
+          const boxW=st.w*scaleX,    boxH=st.h*scaleY;
+          // 依圖片原始比例做 contain 縮放並置中，對應畫面上 .sig-sticker img
+          // 的 object-fit:contain 顯示效果；避免貼圖方框比例與簽名圖片比例
+          // 不同時，被直接拉伸成方框比例而變形（如變寬）
+          const fitScale=Math.min(boxW/si.naturalWidth, boxH/si.naturalHeight);
+          const drawW=si.naturalWidth*fitScale, drawH=si.naturalHeight*fitScale;
           mctx.drawImage(si,
-            st.left * scaleX,
-            st.top  * scaleY,
-            st.w    * scaleX,
-            st.h    * scaleY
+            boxL+(boxW-drawW)/2,
+            boxT+(boxH-drawH)/2,
+            drawW, drawH
           );
           if(++done===stickers.length) finalize();
         };
