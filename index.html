@@ -362,6 +362,11 @@ let lastPressure = 0.5;  // 壓力值（0~1），無感壓設備預設 0.5
 // 自然弧線筆畫在 65° 以內都不會被誤判，故取中間值 35° 留有安全餘裕。
 const CORNER_ANGLE_DEG = 35;
 
+// 筆跡最小絕對寬度（CSS px，與筆刷粗細設定無關）：速度感應筆寬在「細」筆刷
+// （penSize=2）搭配高速筆劃時，計算出的寬度可能低於 1px，導致筆畫忽隱忽現、
+// 斷續不連貫，視覺上呈現字跡殘缺變形；設定下限避免筆畫細到看不清楚。
+const MIN_ABS_WIDTH = 1.3;
+
 /* ── 從事件取得壓力值 ── */
 function getPressure(e){
   // Pointer Events（手寫板）：直接取壓力值
@@ -380,10 +385,10 @@ function startDraw(e){
   lastPressure = getPressure(e);
   points=[p];
   lastX=p.x; lastY=p.y;
-  lastWidth = penSize * MIN_WIDTH_RATIO;
+  lastWidth = Math.max(penSize * MIN_WIDTH_RATIO, MIN_ABS_WIDTH);
   ctx.fillStyle=penColor;
   ctx.beginPath();
-  ctx.arc(p.x, p.y, penSize * lastPressure * 0.6, 0, Math.PI*2);
+  ctx.arc(p.x, p.y, Math.max(penSize * lastPressure * 0.6, MIN_ABS_WIDTH*0.5), 0, Math.PI*2);
   ctx.fill();
 }
 
@@ -404,6 +409,7 @@ function calcDynamicWidth(velocity, pressure){
   let newWidth = penSize * combinedRatio;
   // 平滑過渡
   newWidth = lastWidth * VELOCITY_FILTER + newWidth * (1-VELOCITY_FILTER);
+  newWidth = Math.max(newWidth, MIN_ABS_WIDTH);
   lastWidth = newWidth;
   return newWidth;
 }
@@ -477,7 +483,7 @@ function endDraw(){
     const prev=points[points.length-2];
     const startMid=midPoint(prev,last);
     ctx.strokeStyle=penColor;
-    ctx.lineWidth=lastWidth||penSize;
+    ctx.lineWidth=Math.max(lastWidth||penSize, MIN_ABS_WIDTH);
     ctx.lineCap='round';
     ctx.beginPath();
     ctx.moveTo(startMid.x, startMid.y);
@@ -485,7 +491,7 @@ function endDraw(){
     ctx.stroke();
     ctx.fillStyle=penColor;
     ctx.beginPath();
-    ctx.arc(last.x, last.y, (lastWidth||penSize)*0.45, 0, Math.PI*2);
+    ctx.arc(last.x, last.y, Math.max((lastWidth||penSize)*0.45, MIN_ABS_WIDTH*0.5), 0, Math.PI*2);
     ctx.fill();
   } else if(points.length===1){
     const p=points[0];
@@ -971,19 +977,27 @@ function makeDraggable(el,container){
   el.addEventListener('touchstart',down,{passive:false});
 }
 function makeResizable(handle,el,container){
-  let sx,sy,sw,sh;
+  let sx,sy,sw,sh,ratio=1;
   function down(e){
     e.stopPropagation();e.preventDefault();
     const src=e.touches?e.touches[0]:e;
     sx=src.clientX;sy=src.clientY;sw=el.offsetWidth;sh=el.offsetHeight;
+    // 鎖定圖片原始長寬比，縮放時方框與簽名同比例，不會變形
+    const im=el.querySelector('img');
+    ratio=(im&&im.naturalWidth&&im.naturalHeight)?im.naturalWidth/im.naturalHeight:sw/sh;
     docAdd('mousemove',move);docAdd('mouseup',up);
     docAdd('touchmove',move,{passive:false});docAdd('touchend',up);
   }
   function move(e){
     e.preventDefault();
     const src=e.touches?e.touches[0]:e;
-    el.style.width=Math.max(40,sw+(src.clientX-sx))+'px';
-    el.style.height=Math.max(20,sh+(src.clientY-sy))+'px';
+    // 取 X、Y 位移中較大者驅動縮放，並限制不超出文件範圍
+    const cr=container.getBoundingClientRect();
+    const dx=src.clientX-sx, dy=(src.clientY-sy)*ratio;
+    let w=Math.max(40,sw+(Math.abs(dx)>Math.abs(dy)?dx:dy));
+    w=Math.min(w,cr.width-el.offsetLeft,(cr.height-el.offsetTop)*ratio);
+    el.style.width=w+'px';
+    el.style.height=(w/ratio)+'px';
   }
   function up(){docRm('mousemove',move);docRm('mouseup',up);docRm('touchmove',move);docRm('touchend',up);}
   handle.addEventListener('mousedown',down);
@@ -1053,11 +1067,31 @@ function getImageRealSize(url){
   });
 }
 
+/* 高品質縮小繪製：canvas drawImage 對大幅縮小（如簽名貼圖被縮得很小）預設演算法
+   容易糊成一團、筆畫模糊變形，改用逐次減半的漸進縮小法，縮小到接近目標尺寸後
+   才做最後一次繪製，讓縮小後的簽名筆畫仍保持清晰銳利 */
+function drawImageHQ(ctx, img, dx, dy, dw, dh){
+  let srcCanvas = img, srcW = img.naturalWidth||img.width, srcH = img.naturalHeight||img.height;
+  while(srcW*0.5 > dw && srcH*0.5 > dh){
+    const nw = Math.max(1, Math.round(srcW*0.5)), nh = Math.max(1, Math.round(srcH*0.5));
+    const step = document.createElement('canvas');
+    step.width = nw; step.height = nh;
+    const sctx = step.getContext('2d');
+    sctx.imageSmoothingEnabled = true;
+    sctx.imageSmoothingQuality = 'high';
+    sctx.drawImage(srcCanvas, 0, 0, srcW, srcH, 0, 0, nw, nh);
+    srcCanvas = step; srcW = nw; srcH = nh;
+  }
+  ctx.drawImage(srcCanvas, 0, 0, srcW, srcH, dx, dy, dw, dh);
+}
+
 function mergePage(bgURL, stickers, W, H, displayW, displayH){
   return new Promise(resolve=>{
     const mc=document.getElementById('merge-canvas');
     mc.width=W; mc.height=H;
     const mctx=mc.getContext('2d');
+    mctx.imageSmoothingEnabled = true;
+    mctx.imageSmoothingQuality = 'high';
 
     // 計算位置縮放比例：把畫面座標轉為實際輸出座標
     const scaleX = W / displayW;
@@ -1071,18 +1105,13 @@ function mergePage(bgURL, stickers, W, H, displayW, displayH){
         const si=new Image();
         si.onload=()=>{
           // 把畫面尺寸的位置轉換到實際輸出尺寸
-          const boxL=st.left*scaleX, boxT=st.top*scaleY;
-          const boxW=st.w*scaleX,    boxH=st.h*scaleY;
-          // 依圖片原始比例做 contain 縮放並置中，對應畫面上 .sig-sticker img
-          // 的 object-fit:contain 顯示效果；避免貼圖方框比例與簽名圖片比例
-          // 不同時，被直接拉伸成方框比例而變形（如變寬）
-          const fitScale=Math.min(boxW/si.naturalWidth, boxH/si.naturalHeight);
-          const drawW=si.naturalWidth*fitScale, drawH=si.naturalHeight*fitScale;
-          mctx.drawImage(si,
-            boxL+(boxW-drawW)/2,
-            boxT+(boxH-drawH)/2,
-            drawW, drawH
-          );
+          // 先在「畫面座標」下算出 contain 後的實際圖片大小與位置，
+          // 再以「單一等比例」放大到輸出尺寸，避免 X/Y 縮放比不同造成簽名變形
+          const k=scaleX;
+          const fit=Math.min(st.w/si.naturalWidth, st.h/si.naturalHeight);
+          const dispW=si.naturalWidth*fit, dispH=si.naturalHeight*fit;
+          const dispL=st.left+(st.w-dispW)/2, dispT=st.top+(st.h-dispH)/2;
+          drawImageHQ(mctx, si, dispL*k, dispT*scaleY, dispW*k, dispH*k);
           if(++done===stickers.length) finalize();
         };
         si.onerror=()=>{ if(++done===stickers.length) finalize(); };
